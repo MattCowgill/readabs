@@ -183,3 +183,138 @@ test_that("previous vintages of time series can be loaded", {
     check_local = F
   ))
 })
+
+test_that("read_abs() falls back to table issue date when latest-release URL fails", {
+  sample_xlsx <- testthat::test_path("..", "testdata", "6202021.xlsx")
+  tmp_dir <- tempfile("readabs_fallback_")
+  dir.create(tmp_dir, recursive = TRUE)
+  on.exit(unlink(tmp_dir, recursive = TRUE), add = TRUE)
+
+  mock_meta <- dplyr::tibble(
+    ProductNumber = c("8501.0", "8501.0"),
+    ProductTitle = c("Retail Trade, Australia", "Retail Trade, Australia"),
+    ProductIssue = as.Date(c("2022-07-01", "2022-06-01")),
+    ProductReleaseDate = as.Date(c("2022-08-29", "2022-08-03")),
+    SeriesStart = as.Date(c("1982-04-01", "1982-04-01")),
+    SeriesEnd = as.Date(c("2022-07-31", "2022-06-30")),
+    TableTitle = c(
+      "TABLE 1. Retail Turnover, By Industry Group",
+      "TABLE 11. Retail Turnover, State by Industry Subgroup, Original"
+    ),
+    TableURL = c(
+      "https://www.abs.gov.au/statistics/industry/retail-and-wholesale-trade/retail-trade-australia/latest-release/8501001.xlsx",
+      "https://www.abs.gov.au/statistics/industry/retail-and-wholesale-trade/retail-trade-australia/latest-release/8501011.xlsx"
+    ),
+    TableOrder = c(1, 11),
+    SeriesID = c("A3348573R", "A3348636C")
+  )
+
+  requested_urls <- character()
+  testthat::local_mocked_bindings(
+    check_abs_connection = function() invisible(TRUE),
+    get_abs_xml_metadata = function(url) mock_meta,
+    dl_file = function(url, destfile, quiet = TRUE, method = "auto") {
+      requested_urls <<- c(requested_urls, url)
+      if (grepl("latest-release/8501001\\.xlsx$", url)) {
+        file.copy(sample_xlsx, destfile, overwrite = TRUE)
+        return(0L)
+      }
+      if (grepl("jun-2022/8501011\\.xlsx$", url)) {
+        file.copy(sample_xlsx, destfile, overwrite = TRUE)
+        return(0L)
+      }
+      stop("cannot open URL '", url, "': HTTP status was '404 Not Found'")
+    },
+    .package = "readabs"
+  )
+
+  # Single staggered table falls back to jun-2022 with an informative message
+  expect_message(
+    res_single <- read_abs(
+      "8501.0",
+      tables = 11,
+      path = tmp_dir,
+      check_local = FALSE,
+      retain_files = FALSE
+    ),
+    regexp = "jun-2022"
+  )
+  expect_s3_class(res_single, "tbl_df")
+  expect_gt(nrow(res_single), 0)
+  expect_true(any(grepl("jun-2022/8501011\\.xlsx$", requested_urls)))
+
+  # Mixed request: table 1 uses latest-release while table 11 falls back to jun-2022
+  requested_urls <- character()
+  expect_message(
+    res_mixed <- read_abs(
+      "8501.0",
+      tables = c(1, 11),
+      path = tmp_dir,
+      check_local = FALSE,
+      retain_files = FALSE
+    ),
+    regexp = "jun-2022"
+  )
+  expect_s3_class(res_mixed, "tbl_df")
+  expect_equal(sort(unique(res_mixed$table_no)), c("8501001", "8501011"))
+  expect_false(any(grepl("8501001\\.xls$", requested_urls)))
+})
+
+test_that("read_abs() falls back to SeriesEnd and errors cleanly when all URLs fail", {
+  sample_xlsx <- testthat::test_path("..", "testdata", "6202021.xlsx")
+  tmp_dir <- tempfile("readabs_fallback_err_")
+  dir.create(tmp_dir, recursive = TRUE)
+  on.exit(unlink(tmp_dir, recursive = TRUE), add = TRUE)
+
+  mock_meta <- dplyr::tibble(
+    ProductNumber = "8501.0",
+    ProductTitle = "Retail Trade, Australia",
+    ProductIssue = as.Date(NA_character_),
+    ProductReleaseDate = as.Date("2022-08-03"),
+    SeriesStart = as.Date("1982-04-01"),
+    SeriesEnd = as.Date("2022-06-30"),
+    TableTitle = "TABLE 11. Retail Turnover, State by Industry Subgroup, Original",
+    TableURL = "https://www.abs.gov.au/statistics/industry/retail-and-wholesale-trade/retail-trade-australia/latest-release/8501011.xlsx",
+    TableOrder = 11,
+    SeriesID = "A3348636C"
+  )
+
+  should_fail <- FALSE
+  testthat::local_mocked_bindings(
+    check_abs_connection = function() invisible(TRUE),
+    get_abs_xml_metadata = function(url) mock_meta,
+    dl_file = function(url, destfile, quiet = TRUE, method = "auto") {
+      if (!should_fail && grepl("jun-2022/8501011\\.xlsx$", url)) {
+        file.copy(sample_xlsx, destfile, overwrite = TRUE)
+        return(0L)
+      }
+      stop("cannot open URL '", url, "': HTTP status was '404 Not Found'")
+    },
+    .package = "readabs"
+  )
+
+  expect_message(
+    res_series_end <- read_abs(
+      "8501.0",
+      tables = 11,
+      path = tmp_dir,
+      check_local = FALSE,
+      retain_files = FALSE
+    ),
+    regexp = "jun-2022"
+  )
+  expect_s3_class(res_series_end, "tbl_df")
+  expect_gt(nrow(res_series_end), 0)
+
+  should_fail <- TRUE
+  expect_error(
+    read_abs(
+      "8501.0",
+      tables = 11,
+      path = tmp_dir,
+      check_local = FALSE,
+      retain_files = FALSE
+    ),
+    regexp = "does not appear to be valid"
+  )
+})

@@ -270,17 +270,19 @@ read_abs <- function(cat_no = NULL,
       dplyr::ungroup()
   }
 
-  urls <- unique(xml_dfs$TableURL)
+  raw_urls <- unique(xml_dfs$TableURL)
   # Remove spaces from URLs
-  urls <- gsub(" ", "+", urls)
+  raw_urls <- gsub(" ", "+", raw_urls)
 
   if (as.character(release_date) != "latest") {
-    requested_date <- format(as.Date(release_date), "%b-%Y")
+    requested_date <- format_abs_month(as.Date(release_date))
     urls <- gsub(
       "latest-release",
-      tolower(requested_date),
-      urls
+      requested_date,
+      raw_urls
     )
+  } else {
+    urls <- raw_urls
   }
 
   table_titles <- unique(xml_dfs$TableTitle)
@@ -291,24 +293,15 @@ read_abs <- function(cat_no = NULL,
     ", ", xml_dfs$ProductTitle[1]
   ))
 
-  dl_result <- safely_download_abs(
-    urls = urls,
+  urls <- purrr::map2_chr(
+    .x = urls,
+    .y = raw_urls,
+    .f = download_abs_table_url,
+    xml_dfs = xml_dfs,
+    release_date = release_date,
     path = .path,
     show_progress_bars = show_progress_bars
   )
-
-  if (is.null(dl_result$result)) {
-    urls <- gsub(".xlsx", ".xls", urls)
-    dl_result_xls <- safely_download_abs(
-      urls = urls,
-      path = .path,
-      show_progress_bars = show_progress_bars
-    )
-
-    if (!is.null(dl_result_xls$error)) {
-      stop("URL ", url, " does not appear to be valid.")
-    }
-  }
 
   # extract the sheets to a list
   filenames <- base::basename(urls)
@@ -383,4 +376,83 @@ match_tables <- function(table_list, requested_tables) {
   table_list_predot <- regmatches(table_list, m = predot_matches)
 
   grepl(regex_pattern, table_list_predot, perl = TRUE, ignore.case = TRUE)
+}
+
+# Format the latest date in a vector as a lowercase English ABS URL month
+# (e.g. "jun-2022"), independent of the system locale.
+format_abs_month <- function(date) {
+  if (length(date) == 0 || all(is.na(date))) {
+    return(character(0))
+  }
+  latest <- max(as.Date(date), na.rm = TRUE)
+  if (!is.finite(latest)) {
+    return(character(0))
+  }
+  months_en <- c(
+    "jan", "feb", "mar", "apr", "may", "jun",
+    "jul", "aug", "sep", "oct", "nov", "dec"
+  )
+  lt <- as.POSIXlt(latest)
+  paste0(months_en[lt$mon + 1L], "-", lt$year + 1900L)
+}
+
+# Download a single ABS table URL, falling back from .xlsx to .xls and, for
+# staggered "latest" releases, from "latest-release" to the table's issue month.
+download_abs_table_url <- function(url,
+                                   raw_url,
+                                   xml_dfs,
+                                   release_date,
+                                   path,
+                                   show_progress_bars) {
+  safe_download <- purrr::safely(download_abs)
+
+  try_url <- function(candidate) {
+    res <- safe_download(
+      urls = candidate,
+      path = path,
+      show_progress_bars = show_progress_bars
+    )
+    is.null(res$error)
+  }
+
+  try_with_xls_fallback <- function(candidate) {
+    if (try_url(candidate)) {
+      return(candidate)
+    }
+    if (grepl("\\.xlsx$", candidate)) {
+      xls_candidate <- sub("\\.xlsx$", ".xls", candidate)
+      if (try_url(xls_candidate)) {
+        return(xls_candidate)
+      }
+    }
+    NULL
+  }
+
+  downloaded_url <- try_with_xls_fallback(url)
+  if (!is.null(downloaded_url)) {
+    return(downloaded_url)
+  }
+
+  if (identical(as.character(release_date), "latest") &&
+    grepl("latest-release", url, fixed = TRUE)) {
+    table_rows <- xml_dfs[gsub(" ", "+", xml_dfs$TableURL) == raw_url, , drop = FALSE]
+    fallback_months <- unique(c(
+      if ("ProductIssue" %in% names(table_rows)) format_abs_month(table_rows$ProductIssue),
+      if ("SeriesEnd" %in% names(table_rows)) format_abs_month(table_rows$SeriesEnd)
+    ))
+
+    for (fb_month in fallback_months) {
+      fb_url <- gsub("latest-release", fb_month, url, fixed = TRUE)
+      downloaded_url <- try_with_xls_fallback(fb_url)
+      if (!is.null(downloaded_url)) {
+        message(
+          "Latest release URL ", url, " was unavailable; ",
+          "downloading ", fb_month, " release instead."
+        )
+        return(downloaded_url)
+      }
+    }
+  }
+
+  stop("URL ", url, " does not appear to be valid.")
 }
