@@ -318,3 +318,51 @@ test_that("read_abs() falls back to SeriesEnd and errors cleanly when all URLs f
     regexp = "does not appear to be valid"
   )
 })
+
+test_that("read_abs() sends one failed request for a release with only .xls files", {
+  sample_xls <- testthat::test_path("..", "testdata", "6202021.xls")
+  mock_meta <- dplyr::tibble(
+    ProductNumber = "8501.0",
+    ProductTitle = "Retail Trade, Australia",
+    ProductIssue = as.Date("2018-06-01"),
+    ProductReleaseDate = as.Date("2018-08-03"),
+    SeriesStart = as.Date("1982-04-01"),
+    SeriesEnd = as.Date("2018-06-30"),
+    TableTitle = paste0("TABLE ", 1:3, ". Retail Turnover"),
+    TableURL = paste0(
+      "https://www.abs.gov.au/statistics/retail-trade-australia/latest-release/850100",
+      1:3,
+      ".xlsx"
+    ),
+    TableOrder = 1:3,
+    SeriesID = c("A3348573R", "A3348636C", "A3348585X")
+  )
+
+  requested_files <- character()
+  testthat::local_mocked_bindings(
+    check_abs_connection = function() invisible(TRUE),
+    get_abs_xml_metadata = function(url) mock_meta,
+    dl_file = function(url, destfile, quiet = TRUE, method = "auto") {
+      requested_files <<- c(requested_files, basename(url))
+      if (grepl("\\.xlsx$", url)) {
+        stop("cannot open URL '", url, "': HTTP status was '404 Not Found'")
+      }
+      file.copy(sample_xls, destfile, overwrite = TRUE)
+      return(0L)
+    },
+    .package = "readabs"
+  )
+
+  res <- read_abs(
+    "8501.0",
+    release_date = "2018-06-01",
+    path = tempfile("readabs_xls_"),
+    check_local = FALSE,
+    retain_files = FALSE
+  )
+  expect_equal(sort(unique(res$table_no)), c("8501001", "8501002", "8501003"))
+  expect_equal(
+    requested_files,
+    c("8501001.xlsx", "8501001.xls", "8501002.xls", "8501003.xls")
+  )
+})

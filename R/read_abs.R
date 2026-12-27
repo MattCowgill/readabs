@@ -293,15 +293,22 @@ read_abs <- function(cat_no = NULL,
     ", ", xml_dfs$ProductTitle[1]
   ))
 
-  urls <- purrr::map2_chr(
-    .x = urls,
-    .y = raw_urls,
-    .f = download_abs_table_url,
-    xml_dfs = xml_dfs,
-    release_date = release_date,
-    path = .path,
-    show_progress_bars = show_progress_bars
-  )
+  for (i in seq_along(urls)) {
+    urls[i] <- download_abs_table_url(
+      url = urls[i],
+      raw_url = raw_urls[i],
+      xml_dfs = xml_dfs,
+      release_date = release_date,
+      path = .path,
+      show_progress_bars = show_progress_bars
+    )
+
+    # Older releases only have .xls files, so try .xls first for the other tables
+    if (grepl("\\.xls$", urls[i])) {
+      remaining <- seq_along(urls) > i
+      urls[remaining] <- sub("\\.xlsx$", ".xls", urls[remaining])
+    }
+  }
 
   # extract the sheets to a list
   filenames <- base::basename(urls)
@@ -396,8 +403,8 @@ format_abs_month <- function(date) {
   paste0(months_en[lt$mon + 1L], "-", lt$year + 1900L)
 }
 
-# Download a single ABS table URL, falling back from .xlsx to .xls and, for
-# staggered "latest" releases, from "latest-release" to the table's issue month.
+# Download a single ABS table URL, falling back to the other file extension and,
+# for staggered "latest" releases, from "latest-release" to the table's issue month.
 download_abs_table_url <- function(url,
                                    raw_url,
                                    xml_dfs,
@@ -415,20 +422,16 @@ download_abs_table_url <- function(url,
     is.null(res$error)
   }
 
-  try_with_xls_fallback <- function(candidate) {
-    if (try_url(candidate)) {
-      return(candidate)
+  try_both_extensions <- function(candidate) {
+    other <- if (grepl("\\.xlsx$", candidate)) {
+      sub("\\.xlsx$", ".xls", candidate)
+    } else {
+      sub("\\.xls$", ".xlsx", candidate)
     }
-    if (grepl("\\.xlsx$", candidate)) {
-      xls_candidate <- sub("\\.xlsx$", ".xls", candidate)
-      if (try_url(xls_candidate)) {
-        return(xls_candidate)
-      }
-    }
-    NULL
+    purrr::detect(unique(c(candidate, other)), try_url)
   }
 
-  downloaded_url <- try_with_xls_fallback(url)
+  downloaded_url <- try_both_extensions(url)
   if (!is.null(downloaded_url)) {
     return(downloaded_url)
   }
@@ -443,7 +446,7 @@ download_abs_table_url <- function(url,
 
     for (fb_month in fallback_months) {
       fb_url <- gsub("latest-release", fb_month, url, fixed = TRUE)
-      downloaded_url <- try_with_xls_fallback(fb_url)
+      downloaded_url <- try_both_extensions(fb_url)
       if (!is.null(downloaded_url)) {
         message(
           "Latest release URL ", url, " was unavailable; ",
